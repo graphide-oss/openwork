@@ -284,7 +284,8 @@ jobs:
             [ "$tests" -eq 0 ] && [ "$audit" -eq 0 ]
           else
             # Sharded equivalent of: pnpm --filter @openwork-ee/den-api test:api:security
-            pnpm --config.enable-pre-post-scripts=false --filter @openwork-ee/den-api test:api:security -- --test-shard=${{ matrix.shard }}/4
+            files="$(node -e 'const s=JSON.parse(require("fs").readFileSync("ee/apps/den-api/package.json","utf8")).scripts["test:api:security"]; console.log(s.split(" ").filter(p => p.startsWith("test/api/")).join(" "))')"
+            pnpm --filter @openwork-ee/den-api exec node --conditions=development --import tsx --test --test-shard=${{ matrix.shard }}/4 $files
           fi
 
   # Packaged builds resolve server plugins differently from test source, and
