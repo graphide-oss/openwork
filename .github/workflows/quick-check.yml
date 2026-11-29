@@ -14,6 +14,7 @@ on:
   push:
     branches:
       - dev
+      - graphide-ci
   workflow_dispatch:
 
 concurrency:
@@ -27,7 +28,7 @@ permissions:
 jobs:
   quick-select:
     name: Select quick checks
-    runs-on: ubuntu-latest
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     outputs:
       den_quick: ${{ steps.classify.outputs.den_quick }}
@@ -72,7 +73,7 @@ jobs:
   # TypeScript source. No workspace install.
   quick-static:
     name: Static CI, outbound access and feature registry
-    runs-on: ubuntu-latest
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -142,6 +143,18 @@ jobs:
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11.4.0
+      - name: Get pnpm store path
+        id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - name: Cache pnpm store
+        uses: actions/cache@v5
+        continue-on-error: true
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: ${{ runner.os }}-pnpm-static-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-static-
+            ${{ runner.os }}-pnpm-
       # pnpm's own record of verified lockfiles: an unchanged lockfile is not re-verified.
       - name: Cache pnpm's lockfile policy check
         uses: actions/cache@v5
@@ -192,7 +205,7 @@ jobs:
   # that depends on it, plus Electron main when the desktop is affected.
   quick-typecheck:
     name: Typecheck shipped code
-    runs-on: blacksmith-16vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -213,7 +226,7 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" = pull_request ]; then
             node .github/scripts/typecheck-shipped.mjs --base HEAD^1 --head HEAD
-          elif [ "$EVENT_NAME" = push ] && [ -n "${PUSH_BASE:-}" ] && ! [[ "$PUSH_BASE" =~ ^0+$ ]]; then
+          elif [ "$EVENT_NAME" = push ] && [ "${GITHUB_REF_NAME:-}" != "graphide-ci" ] && [ -n "${PUSH_BASE:-}" ] && ! [[ "$PUSH_BASE" =~ ^0+$ ]]; then
             git fetch --no-tags --depth=1 origin "$PUSH_BASE" || true
             node .github/scripts/typecheck-shipped.mjs --base "$PUSH_BASE" --head HEAD
           else
@@ -224,11 +237,15 @@ jobs:
   # audit secrets, feature rollouts) against the real app and MySQL, plus audit
   # route coverage, when a PR changes Den API inputs and on every dev push.
   den-quick:
-    name: Den API auth and permission tests
+    name: Den API auth and permission tests (shard ${{ matrix.shard }})
     needs: quick-select
     if: needs.quick-select.outputs.den_quick == 'true'
-    runs-on: blacksmith-16vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4]
     env:
       DATABASE_URL: mysql://root:password@127.0.0.1:3306/openwork_den
       DEN_DB_ENCRYPTION_KEY: local-dev-db-encryption-key-please-change-1234567890
@@ -250,27 +267,32 @@ jobs:
       - name: Run the security tests and check audit route coverage
         run: |
           set -euo pipefail
-          # Route introspection imports the app, whose Better Auth registry needs
-          # the schema; it runs beside the tests on its own database.
-          (pnpm --filter @openwork-ee/den-db exec node --import tsx ./node_modules/drizzle-kit/bin.cjs push --force \
-            && pnpm --filter @openwork-ee/den-api audit:coverage) > "$RUNNER_TEMP/audit-coverage.log" 2>&1 &
-          coverage=$!
-          tests=0
-          pnpm --filter @openwork-ee/den-api test:api:security || tests=$?
-          audit=0
-          wait "$coverage" || audit=$?
-          echo "::group::Audit route coverage"
-          cat "$RUNNER_TEMP/audit-coverage.log"
-          echo "::endgroup::"
-          [ "$audit" -eq 0 ] || echo "::error::Audit route coverage failed"
-          [ "$tests" -eq 0 ] && [ "$audit" -eq 0 ]
+          if [ "${{ matrix.shard }}" = "0" ]; then
+            # Route introspection imports the app, whose Better Auth registry needs
+            # the schema; it runs beside the pretest security tests on its own database.
+            (pnpm --filter @openwork-ee/den-db exec node --import tsx ./node_modules/drizzle-kit/bin.cjs push --force \
+              && pnpm --filter @openwork-ee/den-api audit:coverage) > "$RUNNER_TEMP/audit-coverage.log" 2>&1 &
+            coverage=$!
+            tests=0
+            pnpm --filter @openwork-ee/den-api run pretest:api:security || tests=$?
+            audit=0
+            wait "$coverage" || audit=$?
+            echo "::group::Audit route coverage"
+            cat "$RUNNER_TEMP/audit-coverage.log"
+            echo "::endgroup::"
+            [ "$audit" -eq 0 ] || echo "::error::Audit route coverage failed"
+            [ "$tests" -eq 0 ] && [ "$audit" -eq 0 ]
+          else
+            # Sharded equivalent of: pnpm --filter @openwork-ee/den-api test:api:security
+            pnpm --config.enable-pre-post-scripts=false --filter @openwork-ee/den-api test:api:security -- --test-shard=${{ matrix.shard }}/4
+          fi
 
   # Packaged builds resolve server plugins differently from test source, and
   # Electron main is typechecked against the IPC contract: both break the
   # desktop release when wrong.
   desktop-build:
     name: Build the desktop app (Electron typecheck and server bundle)
-    runs-on: blacksmith-16vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -299,7 +321,7 @@ jobs:
   openwork-tests-required:
     needs: [quick-select, quick-static, quick-typecheck, desktop-build, den-quick]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 5
     steps:
       # Only the policy module is needed; the runner's preinstalled Node runs it.
