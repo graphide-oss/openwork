@@ -222,6 +222,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PUSH_BASE: ${{ github.event.before }}
+          NODE_OPTIONS: --max-old-space-size=8192
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = pull_request ]; then
@@ -245,7 +246,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4]
+        shard: [0, 1, 2, 3, 4, 5]
     env:
       DATABASE_URL: mysql://root:password@127.0.0.1:3306/openwork_den
       DEN_DB_ENCRYPTION_KEY: local-dev-db-encryption-key-please-change-1234567890
@@ -260,7 +261,16 @@ jobs:
         with:
           engine: "false"
           evals: "false"
+      - name: Cache Den API workspace builds
+        id: den-deps-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            packages/*/dist
+            ee/packages/*/dist
+          key: den-workspace-deps-v1-${{ hashFiles('pnpm-lock.yaml', 'packages/**', 'ee/packages/**') }}
       - name: Build the Den API's workspace dependencies
+        if: steps.den-deps-cache.outputs.cache-hit != 'true'
         run: pnpm --filter @openwork-ee/den-api build:workspace-dependencies
       - name: Wait for MySQL
         run: docker compose -p openwork-den-local -f packaging/docker/docker-compose.web-local.yml -f packaging/docker/docker-compose.ci-mysql.yml up -d --wait mysql
@@ -269,12 +279,12 @@ jobs:
           set -euo pipefail
           if [ "${{ matrix.shard }}" = "0" ]; then
             # Route introspection imports the app, whose Better Auth registry needs
-            # the schema; it runs beside the pretest security tests on its own database.
+            # the schema; it runs beside part 1 of pretest security tests.
             (pnpm --filter @openwork-ee/den-db exec node --import tsx ./node_modules/drizzle-kit/bin.cjs push --force \
               && pnpm --filter @openwork-ee/den-api audit:coverage) > "$RUNNER_TEMP/audit-coverage.log" 2>&1 &
             coverage=$!
             tests=0
-            pnpm --filter @openwork-ee/den-api run pretest:api:security || tests=$?
+            pnpm --filter @openwork-ee/den-api exec node --conditions=development --import tsx --test test/api/free-auto-safety-cases.api.test.ts || tests=$?
             audit=0
             wait "$coverage" || audit=$?
             echo "::group::Audit route coverage"
@@ -282,6 +292,8 @@ jobs:
             echo "::endgroup::"
             [ "$audit" -eq 0 ] || echo "::error::Audit route coverage failed"
             [ "$tests" -eq 0 ] && [ "$audit" -eq 0 ]
+          elif [ "${{ matrix.shard }}" = "5" ]; then
+            pnpm --filter @openwork-ee/den-api exec node --conditions=development --import tsx --test test/api/free-auto-founders.api.test.ts test/api/free-verified-email.api.test.ts
           else
             # Sharded equivalent of: pnpm --filter @openwork-ee/den-api test:api:security
             files="$(node -e 'const s=JSON.parse(require("fs").readFileSync("ee/apps/den-api/package.json","utf8")).scripts["test:api:security"]; console.log(s.split(" ").filter(p => p.startsWith("test/api/")).join(" "))')"
